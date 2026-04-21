@@ -1,0 +1,11 @@
+environment        = "staging"
+aws_region         = "us-east-1"
+vpc_cidr           = "10.10.0.0/16"
+availability_zones = ["us-east-1a", "us-east-1b"]
+ecs_cpu            = 256
+ecs_memory         = 512
+ecs_desired_count  = 1
+github_org         = "YOUR_GITHUB_ORG"
+github_repo        = "devops-for-node"
+alerts_email       = "ops@example.com"
+# acm_certificate_arn = "arn:aws:acm:us-east-1:ACCOUNT_ID:certificate/CERT_ID"

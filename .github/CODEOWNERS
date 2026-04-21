@@ -1,0 +1,18 @@
+# Code owners — revisores obrigatórios por área de código
+# Documentação: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Regra padrão: qualquer mudança precisa de aprovação de @YOUR_GITHUB_USERNAME
+*                               @YOUR_GITHUB_USERNAME
+
+# Pipeline CI/CD — mudanças exigem revisão cuidadosa
+.github/workflows/              @YOUR_GITHUB_USERNAME
+
+# Infraestrutura — mudanças de infra exigem revisão obrigatória
+terraform/                      @YOUR_GITHUB_USERNAME
+
+# Dockerfile — mudanças de container exigem revisão de segurança
+Dockerfile                      @YOUR_GITHUB_USERNAME
+.dockerignore                   @YOUR_GITHUB_USERNAME
+
+# Documentação técnica
+docs/                           @YOUR_GITHUB_USERNAME

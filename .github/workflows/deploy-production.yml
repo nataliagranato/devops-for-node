@@ -1,0 +1,226 @@
+name: Deploy — Production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to promote to production (must exist in ECR)"
+        required: true
+        type: string
+      skip_approval:
+        description: "Skip manual approval (emergency only)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPOSITORY: devops-for-node
+  ECS_CLUSTER: devops-for-node-production
+  ECS_SERVICE: devops-for-node-production
+  CONTAINER_NAME: devops-for-node
+  ENVIRONMENT: production
+
+jobs:
+  # ─────────────────────────────────────────────
+  # 1. Guard: require staging to have passed
+  # ─────────────────────────────────────────────
+  pre-deploy-check:
+    name: Pre-deploy Validation
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify staging environment is healthy
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            https://staging.devops-for-node.example.com/health || echo "000")
+          if [ "$STATUS" != "200" ]; then
+            echo "Staging is not healthy (HTTP $STATUS). Blocking production deploy."
+            exit 1
+          fi
+          echo "Staging health check passed (HTTP $STATUS)"
+
+  # ─────────────────────────────────────────────
+  # 2. Manual approval gate
+  # ─────────────────────────────────────────────
+  approval:
+    name: Await Manual Approval
+    runs-on: ubuntu-latest
+    needs: pre-deploy-check
+    environment:
+      name: production
+      url: https://devops-for-node.example.com
+    steps:
+      - name: Approved
+        run: echo "Production deploy approved"
+
+  # ─────────────────────────────────────────────
+  # 3. Build / promote image
+  # ─────────────────────────────────────────────
+  build-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    needs: approval
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image-tag: ${{ steps.vars.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image tag
+        id: vars
+        run: |
+          TAG="${{ github.event.inputs.image_tag || github.sha }}"
+          echo "image_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Promote staging image → production tag
+        run: |
+          REGISTRY="${{ steps.ecr-login.outputs.registry }}"
+          REPO="${{ env.ECR_REPOSITORY }}"
+          TAG="${{ steps.vars.outputs.image_tag }}"
+
+          # Re-tag existing image as production-latest (no re-build)
+          docker pull "${REGISTRY}/${REPO}:${TAG}"
+          docker tag  "${REGISTRY}/${REPO}:${TAG}" "${REGISTRY}/${REPO}:production-latest"
+          docker push "${REGISTRY}/${REPO}:production-latest"
+          echo "Promoted ${TAG} → production-latest"
+
+  # ─────────────────────────────────────────────
+  # 4. Blue/Green deploy via ECS
+  # ─────────────────────────────────────────────
+  deploy:
+    name: Deploy to ECS Production (Blue/Green)
+    runs-on: ubuntu-latest
+    needs: build-push
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Capture previous task definition (for rollback)
+        id: previous-task
+        run: |
+          PREV=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --query 'services[0].taskDefinition' \
+            --output text)
+          echo "previous_task_def=${PREV}" >> "$GITHUB_OUTPUT"
+          echo "Previous task definition: $PREV"
+
+      - name: Download current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.ECS_SERVICE }} \
+            --query taskDefinition > task-def.json
+
+      - name: Update task definition with new image
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-def.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ needs.build-push.outputs.image-tag }}
+          environment-variables: |
+            NODE_ENV=production
+            APP_VERSION=${{ needs.build-push.outputs.image-tag }}
+
+      - name: Deploy to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Post-deploy smoke test
+        id: smoke
+        run: |
+          sleep 20
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            https://devops-for-node.example.com/status)
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Production smoke test FAILED (HTTP $STATUS)"
+            exit 1
+          fi
+          echo "Production smoke test passed (HTTP $STATUS)"
+
+      # Auto-rollback on smoke test failure
+      - name: Auto-rollback on failure
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: |
+          echo "Smoke test failed — rolling back to ${{ steps.previous-task.outputs.previous_task_def }}"
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.ECS_SERVICE }} \
+            --task-definition ${{ steps.previous-task.outputs.previous_task_def }} \
+            --force-new-deployment
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }}
+          echo "Rollback completed"
+
+      - name: Notify on success
+        if: success()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": ":rocket: *Production deployed* — `${{ needs.build-push.outputs.image-tag }}` — <https://devops-for-node.example.com/status|Check status>",
+              "channel": "#deployments"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Notify on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": ":fire: *Production deploy FAILED* (auto-rollback triggered) — <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>",
+              "channel": "#deployments"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
